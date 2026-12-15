@@ -1845,23 +1845,48 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Return channel: PUT the encrypted intermediate to the one-time
-          # object URL. No GitHub artifact storage is used. Cross-border
-          # links can stall, so retry the idempotent PUT from the file.
+          # Sequential checkpoints bound retransmission to a single encrypted chunk.
           file="$RUNNER_TEMP/output-${{ matrix.slug }}.tar.gz.age"
-          attempt=0
-          until curl --fail --location --silent --show-error \
-              --retry 3 --connect-timeout 20 --max-time 900 \
-              --upload-file "$file" \
-              --retry-all-errors "$OUTPUT_PUT_URL"; do
-            attempt=$((attempt + 1))
-            if (( attempt >= 6 )); then
-              echo "upload of ${{ matrix.slug }} intermediate failed after $attempt attempts" >&2
-              exit 1
-            fi
-            echo "upload attempt $attempt failed, retrying" >&2
-            sleep $((attempt * 10))
-          done
+          python3 - "$file" <<'PYUPLOAD'
+          import hashlib, http.client, os, sys, time, urllib.parse
+
+          url = urllib.parse.urlsplit(os.environ["OUTPUT_PUT_URL"])
+          connection = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}[url.scheme]
+          conn = connection(url.netloc, timeout=120)
+          with open(sys.argv[1], "rb") as stream:
+              total = os.fstat(stream.fileno()).st_size
+              if not total:
+                  sys.exit("empty upload")
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              stream.seek(0)
+              while block := stream.read(16 * 1024 * 1024):
+                  end = stream.tell()
+                  start = end - len(block)
+                  headers = {
+                      "Content-Range": f"bytes {start}-{end-1}/{total}",
+                      "X-Chunk-SHA256": hashlib.sha256(block).hexdigest(),
+                      "X-Object-SHA256": digest,
+                  }
+                  for attempt in range(8):
+                      try:
+                          conn.request("PUT", url.path + "?" + url.query, block, headers)
+                          response = conn.getresponse()
+                          response.read()
+                          if response.status == (201 if end == total else 204) and response.getheader("X-Upload-Offset") == str(end):
+                              break
+                          if response.status in (400, 403, 409, 410, 413, 416):
+                              sys.exit(f"upload refused at {start}: HTTP {response.status}")
+                      except (OSError, http.client.HTTPException):
+                          pass
+                      conn.close()
+                      if attempt == 7:
+                          sys.exit(f"upload stalled at {start}")
+                      print(f"retrying chunk at {start}", flush=True)
+                      time.sleep(min(30, 2**attempt))
+                  if end == total or end % (128 * 1024 * 1024) == 0:
+                      print(f"checkpoint {end}/{total}", flush=True)
+          conn.close()
+          PYUPLOAD
           echo "uploaded ${{ matrix.slug }} intermediate to bridge server"
 
   publish:
@@ -1894,11 +1919,8 @@ jobs:
           # until every selected slug is present (single-use: deleted from
           # the server once fully delivered here).
           #
-          # --max-time has to fit the link, not the usual case: 2.2 GB at the
-          # 1.8 MB/s of 2026-11-20 20:56 is 21 minutes, and the 900 s that was
-          # here cut the transfer at 1.6 GB. A partial download is not a
-          # delivered object, so the retry starts the file over: the budget
-          # below leaves room for two full attempts inside the job's 60 min.
+          # Resume a broken transfer from the local prefix. Keep a single
+          # attempt bounded even on a link that stalls without closing.
           get_url() {
             python3 -c 'import json,os,sys; print(json.loads(os.environ["OUTPUT_GET_URLS_JSON"])[sys.argv[1]])' "$1"
           }
@@ -1907,7 +1929,7 @@ jobs:
             attempt=0
             until curl --fail --location --silent --show-error \
                 --connect-timeout 20 --max-time 1800 \
-                --retry 3 --retry-all-errors "$url" -o "output-$slug.tar.gz.age"; do
+                --speed-time 120 --speed-limit 1024 --continue-at - "$url" -o "output-$slug.tar.gz.age"; do
               attempt=$((attempt + 1))
               if (( attempt >= 10 )); then
                 echo "intermediate for $slug not available after $attempt attempts" >&2
