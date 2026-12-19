@@ -192,7 +192,7 @@ jobs:
           if set(shard_urls) != want_keys:
               raise SystemExit("shard url mismatch")
           for k, url in shard_urls.items():
-              if not url.startswith("http://47.104.2.255:3001/objects/"):
+              if not re.fullmatch(r"https://jp\.tgazer\.xyz/remixbridge/objects/[a-f0-9-]{36}\?exp=[0-9T:Z-]{20}&sig=[a-f0-9]{64}", url):
                   raise SystemExit("invalid shard url for " + k)
           exp = datetime.fromisoformat(os.environ["EXPIRES_AT"].replace("Z", "+00:00"))
           if datetime.now(timezone.utc) >= exp:
@@ -524,7 +524,7 @@ jobs:
               if set(urls) != set(slugs):
                   raise SystemExit("slug/url mismatch in " + var)
               for slug, url in urls.items():
-                  if not url.startswith("http://47.104.2.255:3001/objects/"):
+                  if not re.fullmatch(r"https://jp\.tgazer\.xyz/remixbridge/objects/[a-f0-9-]{36}\?exp=[0-9T:Z-]{20}&sig=[a-f0-9]{64}", url):
                       raise SystemExit("invalid url for " + slug + " in " + var)
           exp = datetime.fromisoformat(os.environ["EXPIRES_AT"].replace("Z", "+00:00"))
           if datetime.now(timezone.utc) >= exp:
