@@ -1890,7 +1890,12 @@ jobs:
           echo "uploaded ${{ matrix.slug }} intermediate to bridge server"
 
   publish:
-    needs: [select, build]
+    # A skipped optional shard otherwise skips publication transitively.
+    needs: [select, build_shard, build]
+    if: >-
+      ${{ !cancelled() && needs.select.result == 'success' && needs.build.result == 'success' &&
+          ((needs.select.outputs.has_shards == 'true' && needs.build_shard.result == 'success') ||
+           (needs.select.outputs.has_shards == 'false' && needs.build_shard.result == 'skipped')) }}
     runs-on: ubuntu-latest
     # The intermediate is 2.2 GB and comes back through a single object-server GET, so this job's wall clock is set by
     # the link, not by the work: the successful build of 2026-11-20 15:16 downloaded it in 0.4 s on a fast runner and
