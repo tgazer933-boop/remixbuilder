@@ -75,7 +75,7 @@ class ReturnTest(unittest.TestCase):
         self.env["SELECTED_SLUGS"] = "linux-arm64 linux-amd64"
         self.shell(script, fail=True)
 
-    def roundtrip(self, profile, corrupt=False):
+    def roundtrip(self, profile, corrupt=False, split=False):
         choice = self.select((profile + "\n").encode())
         self.assertEqual(choice.get("profile", ""), profile)
         self.env["PACK_PROFILE"] = profile
@@ -85,7 +85,11 @@ class ReturnTest(unittest.TestCase):
             self.env.update(opts)
         src = self.root / "output"
         src.mkdir()
-        sample = os.urandom(1024 * 128 + 1)
+        if split:
+            # Exercise multi-volume output without a 256 MiB fixture. The real
+            # validated size was checked above; only scale down the 7z input.
+            self.env["VOLUME_MIB"] = "1"
+        sample = os.urandom((2 * 1024**2 if split else 128 * 1024) + 1)
         (src / "example file.gz").write_bytes(sample)
         self.shell('set -eu; age-keygen -o ephemeral')
         self.env["OUTPUT_AGE_RECIPIENT"] = subprocess.check_output(
@@ -118,7 +122,13 @@ class ReturnTest(unittest.TestCase):
             sha256sum -c SHA256SUMS
             grep -Fxq public_version=test BRIDGE-MANIFEST.txt
         ''')
-        self.assertEqual((self.root / "out/linux-arm64/example file.gz").read_bytes(), sample)
+        self.assertTrue((self.root / "out/linux-arm64/example file.gz").read_bytes() == sample)
+        parts = sorted(self.root.glob("artifact-test.7z.0*"))
+        self.assertEqual([p.suffix for p in parts], [".001", ".002", ".003"] if split else [".001"])
+        if split:
+            self.assertEqual(parts[0].stat().st_size, 1024**2)
+            parts[1].unlink()
+            self.shell("sha256sum -c artifact-test.7z.sha256", fail=True)
 
     def test_legacy(self):
         self.roundtrip("")
@@ -128,6 +138,9 @@ class ReturnTest(unittest.TestCase):
 
     def test_store(self):
         self.roundtrip("store-256")
+
+    def test_split(self):
+        self.roundtrip("store-384", split=True)
 
     def test_truncated(self):
         self.roundtrip("store-1400", corrupt=True)
