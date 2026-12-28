@@ -435,6 +435,7 @@ jobs:
     needs: [select, build_shard]
     outputs:
       return_route: ${{ steps.return_upload.outcome }}
+      pack_profile: ${{ steps.return_route.outputs.profile }}
     if: ${{ always() && needs.select.result == 'success' && (needs.build_shard.result == 'success' || needs.build_shard.result == 'skipped') }}
     strategy:
       fail-fast: false
@@ -1566,6 +1567,30 @@ jobs:
           rm -f source.tar bundle.tar
           rm -rf bundle
 
+      # Only the signed pilot, before project code runs. The marker may
+      # select a fixed profile, never supply flags, commands or output paths.
+      - name: Select encrypted return route
+        id: return_route
+        if: inputs.recipe == 'shell' && inputs.platforms == 'linux-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=$(printf '%s' "$CONTEXT_REPO" | sha256sum | cut -d' ' -f1)
+          marker="$RUNNER_TEMP/build/src/.bridge/fast-transport-v1"
+          if [[ "$project" == 155ee9ceacf916408424956e819b28bd7c2f1c0b6feec434f4cd872fde2958e9 ]] &&
+             [[ -f "$marker" ]] && grep -qx artifact-v1 "$marker"; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+            policy="$RUNNER_TEMP/build/src/.bridge/release-pack-v2"
+            if [[ -f "$policy" && ! -L "$policy" && ! -L "${policy%/*}" ]]; then
+              for profile in store-256 store-384 store-1400 compress-256 compress-384; do
+                if printf '%s\n' "$profile" | cmp -s - "$policy"; then
+                  echo "profile=$profile" >> "$GITHUB_OUTPUT"
+                  break
+                fi
+              done
+            fi
+          fi
+
       - name: Compute encrypted cache scope
         id: cache_scope
         shell: bash
@@ -1830,33 +1855,32 @@ jobs:
           key: ${{ steps.cache_scope.outputs.key }}
 
       - name: Encrypt intermediate output
+        id: encrypt_return
         shell: bash
+        env:
+          PACK_PROFILE: ${{ steps.return_route.outputs.profile }}
         run: |
           set -euo pipefail
-          if command -v pigz >/dev/null 2>&1; then
-            (cd "$RUNNER_TEMP" && tar -C output -I 'pigz -1' -cf output.tar.gz .)
+          if [[ "$PACK_PROFILE" == store-* ]]; then
+            # Precompressed payload: tar is only stream framing. Never persist
+            # a plaintext intermediate or give release credentials to this job.
+            file="output-${SLUG}.tar.age"
+            tar -C "$RUNNER_TEMP/output" -cf - . |
+              age -r "$OUTPUT_AGE_RECIPIENT" -o "$RUNNER_TEMP/$file"
+            rm -rf "$RUNNER_TEMP/output"
           else
-            (cd "$RUNNER_TEMP" && GZIP=-1 tar -C output -czf output.tar.gz .)
+            file="output-${SLUG}.tar.gz.age"
+            if command -v pigz >/dev/null 2>&1; then
+              (cd "$RUNNER_TEMP" && tar -C output -I 'pigz -1' -cf output.tar.gz .)
+            else
+              (cd "$RUNNER_TEMP" && GZIP=-1 tar -C output -czf output.tar.gz .)
+            fi
+            age -r "$OUTPUT_AGE_RECIPIENT" \
+              -o "$RUNNER_TEMP/output-${SLUG}.tar.gz.age" \
+              "$RUNNER_TEMP/output.tar.gz"
+            rm -rf "$RUNNER_TEMP/output" "$RUNNER_TEMP/output.tar.gz"
           fi
-          age -r "$OUTPUT_AGE_RECIPIENT" \
-            -o "$RUNNER_TEMP/output-${SLUG}.tar.gz.age" \
-            "$RUNNER_TEMP/output.tar.gz"
-          rm -rf "$RUNNER_TEMP/output" "$RUNNER_TEMP/output.tar.gz"
-
-      # Opt-in only for the signed, single-platform pilot. Keep both existing
-      # encryption layers; the transport action receives only the .age file.
-      - name: Select encrypted return route
-        id: return_route
-        if: inputs.recipe == 'shell' && inputs.platforms == 'linux-arm64'
-        shell: bash
-        run: |
-          set -euo pipefail
-          project=$(printf '%s' "$CONTEXT_REPO" | sha256sum | cut -d' ' -f1)
-          marker="$RUNNER_TEMP/build/src/.bridge/fast-transport-v1"
-          if [[ "$project" == 155ee9ceacf916408424956e819b28bd7c2f1c0b6feec434f4cd872fde2958e9 ]] &&
-             [[ -f "$marker" ]] && grep -qx artifact-v1 "$marker"; then
-            echo 'enabled=true' >> "$GITHUB_OUTPUT"
-          fi
+          printf 'file=%s\n' "$file" >> "$GITHUB_OUTPUT"
 
       - name: Upload encrypted intermediate within run
         id: return_upload
@@ -1865,7 +1889,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bridge-return-linux-arm64
-          path: ${{ runner.temp }}/output-linux-arm64.tar.gz.age
+          path: ${{ runner.temp }}/${{ steps.encrypt_return.outputs.file }}
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
@@ -1873,11 +1897,13 @@ jobs:
 
       - name: Upload encrypted intermediate to bridge object server
         if: success() && steps.return_upload.outcome != 'success'
+        env:
+          RETURN_FILE: ${{ steps.encrypt_return.outputs.file }}
         shell: bash
         run: |
           set -euo pipefail
           # Sequential checkpoints bound retransmission to a single encrypted chunk.
-          file="$RUNNER_TEMP/output-${{ matrix.slug }}.tar.gz.age"
+          file="$RUNNER_TEMP/${RETURN_FILE:?}"
           python3 - "$file" <<'PYUPLOAD'
           import hashlib, http.client, os, sys, time, urllib.parse
 
@@ -1944,8 +1970,23 @@ jobs:
       OUTPUT_KEY_WRAP: ${{ inputs.output_key_wrap }}
       OUTPUT_PASS_WRAP: ${{ inputs.output_pass_wrap }}
       SELECTED_SLUGS: ${{ needs.select.outputs.slugs }}
+      PACK_PROFILE: ${{ needs.build.outputs.pack_profile }}
 
     steps:
+      - name: Validate release profile
+        if: needs.build.outputs.pack_profile != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SELECTED_SLUGS" == linux-arm64 && "$RECIPE" == shell ]] || exit 1
+          case "$PACK_PROFILE" in
+            store-256|store-384|store-1400) echo 'RETURN_EXT=tar.age' >> "$GITHUB_ENV" ;;
+            compress-256|compress-384) ;;
+            *) echo "invalid release profile" >&2; exit 1 ;;
+          esac
+          echo "VOLUME_MIB=${PACK_PROFILE#*-}" >> "$GITHUB_ENV"
+          echo "release profile: $PACK_PROFILE"
+
       - name: Download encrypted intermediate within run
         if: needs.build.outputs.return_route == 'success'
         uses: actions/download-artifact@v4
@@ -1958,9 +1999,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$SELECTED_SLUGS" = linux-arm64
-          f="$RUNNER_TEMP/bridge-return/output-linux-arm64.tar.gz.age"
+          file="output-linux-arm64.${RETURN_EXT:-tar.gz.age}"
+          f="$RUNNER_TEMP/bridge-return/$file"
           test -s "$f" && test ! -L "$f" || exit 1
-          mv "$f" ./output-linux-arm64.tar.gz.age
+          mv "$f" "./$file"
 
       - name: Download per-leg encrypted intermediates
         if: needs.build.outputs.return_route != 'success'
@@ -1982,7 +2024,7 @@ jobs:
             attempt=0
             until curl --fail --location --silent --show-error \
                 --connect-timeout 20 --max-time 1800 \
-                --speed-time 120 --speed-limit 1024 --continue-at - "$url" -o "output-$slug.tar.gz.age"; do
+                --speed-time 120 --speed-limit 1024 --continue-at - "$url" -o "output-$slug.${RETURN_EXT:-tar.gz.age}"; do
               attempt=$((attempt + 1))
               if (( attempt >= 10 )); then
                 echo "intermediate for $slug not available after $attempt attempts" >&2
@@ -1998,8 +2040,22 @@ jobs:
           BRIDGE_OUTPUT_AGE_KEY: ${{ secrets.BRIDGE_OUTPUT_AGE_KEY }}
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq age p7zip-full pigz
+          if [[ "${RETURN_EXT:-}" == tar.age ]]; then
+            # No pigz needed for store mode. Prefer installed tools and the
+            # runner's existing signed apt indexes; refresh only on failure.
+            missing=()
+            command -v age >/dev/null || missing+=(age)
+            command -v 7z >/dev/null || missing+=(p7zip-full)
+            if (( ${#missing[@]} )); then
+              sudo apt-get install -y -qq --no-install-recommends "${missing[@]}" || {
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq --no-install-recommends "${missing[@]}"
+              }
+            fi
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq age p7zip-full pigz
+          fi
           # Unwrap the one-time output keypair and passphrase for this build.
           wrap="$RUNNER_TEMP/bridge/unwrap.agekey"
           eph="$RUNNER_TEMP/bridge/output.agekey"
@@ -2013,11 +2069,21 @@ jobs:
           shred -u "$wrap" "$RUNNER_TEMP/bridge/pass.age"
           echo "::add-mask::$OUTPUT_PASSPHRASE"
           mkdir output
+          level=1
           for slug in $SELECTED_SLUGS; do
-            age --decrypt -i "$eph" -o "output-$slug.tar.gz" "output-$slug.tar.gz.age"
             mkdir "output/$slug"
-            tar -I pigz -xf "output-$slug.tar.gz" -C "output/$slug"
-            rm -f "output-$slug.tar.gz" "output-$slug.tar.gz.age"
+            if [[ "${RETURN_EXT:-}" == tar.age ]]; then
+              level=0
+              # Drain the authenticated stream to EOF, including end padding.
+              # pipefail prevents any partial result from being published.
+              age --decrypt -i "$eph" "output-$slug.tar.age" |
+                tar --ignore-zeros -xf - -C "output/$slug"
+              rm -f "output-$slug.tar.age"
+            else
+              age --decrypt -i "$eph" -o "output-$slug.tar.gz" "output-$slug.tar.gz.age"
+              tar -I pigz -xf "output-$slug.tar.gz" -C "output/$slug"
+              rm -f "output-$slug.tar.gz" "output-$slug.tar.gz.age"
+            fi
           done
           shred -u "$eph"
           rm -f "$RUNNER_TEMP/bridge/output-key.age"
@@ -2031,9 +2097,13 @@ jobs:
           asset="artifact-$PUBLIC_VERSION.7z"
           (
             cd output
-            7z a -bd -bso0 -bsp0 -t7z -mx=1 -mhe=on -v1400m \
+            7z a -bd -bso0 -bsp0 -t7z "-mx=$level" -mhe=on "-v${VOLUME_MIB:-1400}m" \
               -p"${OUTPUT_PASSPHRASE:?}" "../$asset" .
           )
+          # The current fetch protocol accepts .001 through .099 only.
+          [[ -s "$asset.001" && ! -e "$asset.100" ]] || {
+            echo "volume count outside supported range (1..99)" >&2; exit 1;
+          }
           ls -l "$asset".0* >&2
           sha256sum "$asset".0* > "$asset.sha256"
           cat "$asset.sha256" >&2
