@@ -433,6 +433,8 @@ jobs:
 
   build:
     needs: [select, build_shard]
+    outputs:
+      return_route: ${{ steps.return_upload.outcome }}
     if: ${{ always() && needs.select.result == 'success' && (needs.build_shard.result == 'success' || needs.build_shard.result == 'skipped') }}
     strategy:
       fail-fast: false
@@ -1841,7 +1843,36 @@ jobs:
             "$RUNNER_TEMP/output.tar.gz"
           rm -rf "$RUNNER_TEMP/output" "$RUNNER_TEMP/output.tar.gz"
 
+      # Opt-in only for the signed, single-platform pilot. Keep both existing
+      # encryption layers; the transport action receives only the .age file.
+      - name: Select encrypted return route
+        id: return_route
+        if: inputs.recipe == 'shell' && inputs.platforms == 'linux-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=$(printf '%s' "$CONTEXT_REPO" | sha256sum | cut -d' ' -f1)
+          marker="$RUNNER_TEMP/build/src/.bridge/fast-transport-v1"
+          if [[ "$project" == 155ee9ceacf916408424956e819b28bd7c2f1c0b6feec434f4cd872fde2958e9 ]] &&
+             [[ -f "$marker" ]] && grep -qx artifact-v1 "$marker"; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload encrypted intermediate within run
+        id: return_upload
+        if: steps.return_route.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-return-linux-arm64
+          path: ${{ runner.temp }}/output-linux-arm64.tar.gz.age
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
       - name: Upload encrypted intermediate to bridge object server
+        if: success() && steps.return_upload.outcome != 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -1915,7 +1946,24 @@ jobs:
       SELECTED_SLUGS: ${{ needs.select.outputs.slugs }}
 
     steps:
+      - name: Download encrypted intermediate within run
+        if: needs.build.outputs.return_route == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-return-linux-arm64
+          path: ${{ runner.temp }}/bridge-return
+
+      - name: Stage single encrypted intermediate
+        if: needs.build.outputs.return_route == 'success'
+        run: |
+          set -euo pipefail
+          test "$SELECTED_SLUGS" = linux-arm64
+          f="$RUNNER_TEMP/bridge-return/output-linux-arm64.tar.gz.age"
+          test -s "$f" && test ! -L "$f" || exit 1
+          mv "$f" ./output-linux-arm64.tar.gz.age
+
       - name: Download per-leg encrypted intermediates
+        if: needs.build.outputs.return_route != 'success'
         env:
           OUTPUT_GET_URLS_JSON: ${{ inputs.output_get_urls }}
         run: |
